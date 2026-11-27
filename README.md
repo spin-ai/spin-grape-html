@@ -40,6 +40,20 @@ npm start                # http://127.0.0.1:8787
 
 发送前如果画布有未保存的改动，会先自动保存，保证 Pi 看到的是最新版本。
 
+### 同步为什么是可靠的
+
+文件监听（`fs.watch`）只是尽力而为：原子写入、同一毫秒内的连续写入、SSE 断线
+都可能让某次改动没有通知到浏览器。所以重载路径做了三层保险：
+
+| 机制 | 解决的问题 |
+| --- | --- |
+| 每轮 Pi 结束后对比全站 mtime，补发漏掉的改动 | watcher 丢事件 |
+| 前端按 mtime 去重 + 180ms 合并，重载期间的改动排队补一次 | 重复重绘、事件被吞 |
+| SSE 断线重连后补一次同步 | 断线期间的改动 |
+
+画布上有未保存的手工改动时不会被静默覆盖：工具条会提示，并给出「载入磁盘版本」按钮。
+本服务自己的保存不会触发画布重绘，撤销栈因此不会被清空。
+
 ### 结构化上下文长什么样
 
 ```xml
@@ -117,6 +131,7 @@ pi --mode rpc --no-session --no-extensions --no-mcp --no-skills --no-prompt-temp
 ```
 server/
   index.js        Express：SSE、页面读写、历史、URL 导入、Pi 生命周期
+  page-sync.js    页面 mtime 对账：补发 watcher 漏掉的改动
   pi-rpc.js       最小 Pi RPC 客户端（严格 JSONL，按 LF 切分）
   prompt.js       系统提示、<ui-context> 组装、Pi 启动参数
   workspace.js    页面读写、历史快照、恢复
@@ -136,6 +151,7 @@ web/
   src/doc.js      HTML 文档 ↔ 画布模型（纯函数，可单测）
   src/markdown.js 轻量 Markdown 渲染
   src/api.js      请求与 SSE 封装
+  src/reload.js   重载调度：合并多次文件变更、不丢通知
 site/             被编辑的页面（Pi 的工作目录）
 data/history/     自动快照（git 忽略）
 test/             node:test 单测

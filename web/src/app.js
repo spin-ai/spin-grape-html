@@ -11,6 +11,7 @@ import {
 } from "./editor.js";
 import { describeSelection, getSourceIds, setSourceIds } from "./context.js";
 import { formatCss } from "./css.js";
+import { createReloadScheduler } from "./reload.js";
 import { containsMermaid, mergeDocument, splitDocument, stripUnusedIds, unwrapBody } from "./doc.js";
 
 const $ = (id) => document.getElementById(id);
@@ -68,7 +69,10 @@ const state = {
   selection: null,
   selectionAt: 0,
   cssExtras: [],
-  lastReloadAt: 0,
+  /** 当前画布内容对应的磁盘 mtime，用于丢弃重复/过期的 file_changed 通知。 */
+  loadedMtime: 0,
+  /** 载入刚完成时 GrapesJS 还会补发一批 update，这段时间内不判定为“脏”。 */
+  quietUntil: 0,
 };
 
 /* ------------------------------------------------------------------ *
@@ -83,6 +87,8 @@ const editor = createEditor({
   traitsEl: "#traits-container",
   onUpdate: () => {
     if (state.loading) return;
+    // 载入后会有一批异步 update（css 规则写入 / iframe 重绘），它们不算用户改动
+    if (Date.now() < state.quietUntil) return;
     markDirty(true);
   },
   onSelect: (component) => {
@@ -186,10 +192,14 @@ async function loadPage(name, { selector = null, scrollTop = 0, quiet = false } 
   restoreCanvasScroll(editor, scrollTop);
   markDirty(false);
 
+  // 记下磁盘版本：相同 mtime 的 file_changed 可以直接忽略，避免无意义的重绘
+  state.loadedMtime = Number(page.mtime) || 0;
+
   // setComponents 触发的 update 可能是异步的，等两帧再解除 loading
   requestAnimationFrame(() =>
     requestAnimationFrame(() => {
       state.loading = false;
+      state.quietUntil = Date.now() + 400;
       editor.UndoManager.clear();
     }),
   );
@@ -356,6 +366,8 @@ function startSelectionLoop() {
 
   window.addEventListener("resize", positionSelectionBar);
   editor.on("canvas:frame:load", () => {
+    // 画布 iframe 重绘后 GrapesJS 还会补发一批 update，这段时间内不算用户改动
+    state.quietUntil = Date.now() + 400;
     const frame = editor.Canvas.getFrameEl();
     try {
       frame?.contentWindow?.addEventListener("scroll", positionSelectionBar, { passive: true, capture: true });
@@ -435,8 +447,40 @@ chat.input.addEventListener("keydown", (event) => {
  * 事件流
  * ------------------------------------------------------------------ */
 
+/** SSE 是否已经成功连接过一次：用于区分首次连接与断线重连。 */
+let sseConnectedOnce = false;
+
+let reloadSelector = null;
+
+/**
+ * 重载画布：合并同一轮里的多次文件变更，重载期间有新改动则补一次。
+ * 有未保存的画布改动时不覆盖（isBusy → 跳过，由 handleFileChanged 提示用户）。
+ */
+const reloader = createReloadScheduler({
+  isBusy: () => state.dirty || !state.current,
+  onError: (error) => toast(`重新载入失败：${error.message}`, "error"),
+  load: async () => {
+    const explicitSelector = reloadSelector;
+    reloadSelector = null;
+
+    const scrollTop = canvasScroll(editor);
+    const target = explicitSelector || state.selection?.selector || null;
+    await loadPage(state.current, { selector: target, scrollTop, quiet: true });
+    // 标题/文件列表可能也变了
+    refreshPages().catch(() => {});
+  },
+});
+
 connectEvents({
-  onOpen: () => applyStatus({ pi: state.pi }),
+  onOpen: () => {
+    applyStatus({ pi: state.pi });
+    // 断线重连后可能错过了文件变更：补一次同步
+    if (sseConnectedOnce) {
+      refreshPages().catch(() => {});
+      reloader.schedule();
+    }
+    sseConnectedOnce = true;
+  },
   onEvent: (event) => {
     switch (event.type) {
       case "hello":
@@ -482,25 +526,41 @@ connectEvents({
   },
 });
 
-let reloadQueued = false;
-async function handleFileChanged(event) {
+function handleFileChanged(event) {
+  // 本标签页自己的保存：接口已经返回结果，不需要重绘
   if (event.origin === "client") return;
-  if (event.file !== state.current) {
+
+  if (!event.file || event.file !== state.current) {
     refreshPages().catch(() => {});
     return;
   }
 
+  // 同一份磁盘内容（重复通知 / 迟到的 watcher 事件）不必重绘
+  const mtime = Number(event.mtime) || 0;
+  if (!state.dirty && mtime && mtime <= state.loadedMtime) return;
+
   if (state.dirty) {
-    toast(`磁盘上的 ${event.file} 已更新，但画布有未保存改动`, "warning", {
-      action: { label: "载入磁盘版本", onClick: () => reloadFromDisk({ force: true }) },
-    });
+    warnDiskChanged(event.file);
     return;
   }
-  await reloadFromDisk();
+  reloader.schedule();
+}
+
+/** Pi 改动磁盘时画布上有未保存改动：给一次明确的出口，而不是默默不同步。 */
+let diskWarnAt = 0;
+function warnDiskChanged(file) {
+  const now = Date.now();
+  if (now - diskWarnAt < 3000) return;
+  diskWarnAt = now;
+  toast(`磁盘上的 ${file} 已更新，但画布有未保存改动`, "warning", {
+    action: { label: "载入磁盘版本", onClick: () => reloadFromDisk({ force: true }) },
+    timeout: 8000,
+  });
 }
 
 async function handleCanvasReload(event) {
   if (event.file && event.file !== state.current) {
+    if (state.dirty) await savePage({ silent: true }).catch(() => {});
     await loadPage(event.file, { selector: event.selector || null });
     await refreshPages();
     return;
@@ -511,28 +571,10 @@ async function handleCanvasReload(event) {
 async function reloadFromDisk({ force = false, selector = null } = {}) {
   if (!state.current) return;
   if (state.dirty && !force) return;
-  if (reloadQueued) return;
-  reloadQueued = true;
-
-  const now = Date.now();
-  if (now - state.lastReloadAt < 120) {
-    setTimeout(() => {
-      reloadQueued = false;
-      reloadFromDisk({ force: true, selector });
-    }, 150);
-    return;
-  }
-  state.lastReloadAt = now;
-
-  const scrollTop = canvasScroll(editor);
-  const target = selector || state.selection?.selector || null;
-  try {
-    await loadPage(state.current, { selector: target, scrollTop, quiet: true });
-  } catch (error) {
-    toast(`重新载入失败：${error.message}`, "error");
-  } finally {
-    reloadQueued = false;
-  }
+  // force：以磁盘内容为准，丢掉画布上的未保存改动
+  if (force) markDirty(false);
+  if (selector) reloadSelector = selector;
+  await reloader.run();
 }
 
 /* ------------------------------------------------------------------ *

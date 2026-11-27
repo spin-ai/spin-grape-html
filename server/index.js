@@ -8,6 +8,7 @@ import { PiRpc } from "./pi-rpc.js";
 import { Workspace } from "./workspace.js";
 import { buildPiArgs, buildSystemPrompt, composePrompt } from "./prompt.js";
 import { fetchRemotePage, slugForUrl } from "./importer.js";
+import { diffPageMtimes, isSameMtime } from "./page-sync.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.PORT || 8787);
@@ -119,6 +120,62 @@ function assistantText(item) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 页面改动 → 画布同步
+ * ------------------------------------------------------------------ */
+
+/**
+ * 本服务自己写过的文件（文件名 → mtime）。
+ * 这些写入已经由对应接口主动广播过，watcher 再发一次只会让画布白刷一遍
+ * （重绘会清掉撤销栈，还可能和 Pi 的改动撞在一起）。
+ */
+const selfWrites = new Map();
+
+function rememberSelfWrite(name, mtime) {
+  if (!name || mtime == null) return;
+  selfWrites.set(name, mtime);
+  setTimeout(() => {
+    if (selfWrites.has(name) && isSameMtime(selfWrites.get(name), mtime)) selfWrites.delete(name);
+  }, 5000).unref?.();
+}
+
+function consumeSelfWrite(name, mtime) {
+  const known = selfWrites.get(name);
+  if (known == null || !isSameMtime(known, mtime)) return false;
+  selfWrites.delete(name);
+  return true;
+}
+
+/** 每轮 Pi 运行开始时的页面 mtime 快照（Promise<Map>），settled 时对比补发。 */
+let turnStartMtimes = null;
+
+async function capturePageMtimes() {
+  const pages = await workspace.listPages().catch(() => []);
+  return new Map(pages.map((page) => [page.name, page.mtime]));
+}
+
+/**
+ * 回合结束后对账：把 watcher 漏掉的改动补发给前端。
+ * 前端按 mtime 去重，所以重复通知不会导致重复重绘。
+ */
+async function flushChangedPages() {
+  const pending = turnStartMtimes;
+  turnStartMtimes = null;
+
+  const before = pending ? await pending.catch(() => null) : null;
+  const pages = await workspace.listPages().catch(() => []);
+  const after = new Map(pages.map((page) => [page.name, page.mtime]));
+  const changed = before ? diffPageMtimes(before, after) : canvasState.file ? [canvasState.file] : [];
+
+  for (const name of changed) {
+    const page = pages.find((entry) => entry.name === name);
+    if (!page) continue;
+    if (consumeSelfWrite(name, page.mtime)) continue;
+    if (process.env.PI_DEBUG === "1") console.log(`[sync] 补发改动：${name}`);
+    broadcast({ type: "file_changed", file: name, mtime: page.mtime, origin: "agent" });
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Pi 事件 → 对话记录
  * ------------------------------------------------------------------ */
 
@@ -127,6 +184,8 @@ function handlePiEvent(event) {
     case "agent_start":
       piStatus = "running";
       broadcastStatus();
+      // prompt 阶段已经记过快照；这里只是兜底（例如扩展自己发起的一轮）
+      turnStartMtimes ??= capturePageMtimes();
       break;
 
     case "agent_settled":
@@ -141,6 +200,8 @@ function handlePiEvent(event) {
       activeAssistantId = null;
       broadcastStatus();
       refreshPiInfo();
+      // Pi 写文件不一定每次都触发 watcher（原子写入/连续写入），结束时再对一次账
+      flushChangedPages().catch((error) => console.error("[sync]", error.message));
       break;
 
     case "message_start": {
@@ -385,6 +446,8 @@ function startWatcher() {
         watcherTimers.delete(filename);
         try {
           const stat = await fsp.stat(path.join(workspace.siteDir, filename));
+          // 自己刚写的文件：接口已经广播过，跳过以免画布白刷一次
+          if (consumeSelfWrite(filename, stat.mtimeMs)) return;
           broadcast({ type: "file_changed", file: filename, mtime: stat.mtimeMs });
         } catch {
           /* 文件被删除 */
@@ -489,6 +552,7 @@ app.put(
       return;
     }
     const result = await workspace.writePage(req.params.name, html);
+    rememberSelfWrite(result.name, result.mtime);
     broadcast({ type: "file_changed", file: result.name, mtime: result.mtime, origin: "client" });
     res.json({ ok: true, ...result });
   }),
@@ -522,6 +586,7 @@ app.post(
   asyncRoute(async (req, res) => {
     const id = req.body?.id;
     const result = await workspace.restoreVersion(req.params.name, id);
+    rememberSelfWrite(result.name, result.mtime);
     broadcast({ type: "file_changed", file: result.name, mtime: result.mtime, origin: "restore" });
     res.json({ ok: true, ...result });
   }),
@@ -559,6 +624,9 @@ app.post(
     });
 
     const streamingBehavior = piStatus === "running" ? req.body?.streamingBehavior || "steer" : undefined;
+
+    // 记下本轮开始前的页面 mtime：Pi 结束后用它补发 watcher 可能漏掉的改动
+    turnStartMtimes ??= capturePageMtimes();
 
     try {
       const disposition = await client.prompt(composePrompt({ message, context }), {
@@ -636,7 +704,8 @@ app.post(
       counter += 1;
     }
 
-    await workspace.writePage(name, result.html);
+    const written = await workspace.writePage(name, result.html);
+    rememberSelfWrite(written.name, written.mtime);
     broadcast({ type: "pages_changed" });
     res.json({
       ok: true,
